@@ -50,6 +50,8 @@ directories are created as needed.
 
 - `build.rill`: manifest parser, option parser, include and governor expansion,
   and native build runner
+- `headers/std.rillh`: shared path and word helpers
+- `governors/build.rillgov`: resource governor for ball-build
 
 ## License
 

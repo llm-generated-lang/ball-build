@@ -14,54 +14,8 @@
 # after SOURCE are passed to bounce. Paths are relative to the manifest
 # directory. Paths with spaces are not supported.
 
-def choose = fn(flag, yes, no) => at(flag, no, [no, yes])
-def one_of = fn(x, xs) => xs |> any(fn(y) => y == x)
-def digit_chars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
-
-def starts_with = fn(prefix, s) =>
-  let n = length(prefix) in
-  (length(s) >= n) * (take(n, s) == prefix)
-
-def ends_with = fn(suffix, s) =>
-  let n = length(suffix) in
-  (length(s) >= n) * (drop(length(s) - n, s) == suffix)
-
-def after_prefix = fn(prefix, s) =>
-  choose(starts_with(prefix, s), trim(drop(length(prefix), s)), "")
-
-# ---------------------------------------------------------------------------
-# Paths and whitespace words
-# ---------------------------------------------------------------------------
-
-def dir_of = fn(path) =>
-  let parts = split("/", path) in
-  choose(length(parts) > 1,
-    join("/", take(length(parts) - 1, parts)),
-    ".")
-
-def is_abs = fn(path) => starts_with("/", path)
-
-def has_slash = fn(s) => s |> chars |> any(fn(c) => c == "/")
-
-def resolve_path = fn(base, p) =>
-  choose(is_abs(p), p,
-    choose(base == "", p,
-      choose(base == ".", p,
-        choose(starts_with("./", p), p, base ++ "/" ++ p))))
-
-def is_ws = fn(c) => max(c == " ", c == "\t")
-def has_ws = fn(s) => s |> chars |> any(is_ws)
-
-def split_words = fn(text) =>
-  let st = text
-    |> chars
-    |> foldl(fn(st, c) =>
-      choose(is_ws(c),
-        {words: st.words ++ map(fn(ignored) => st.cur, range(length(st.cur) > 0)),
-         cur: ""},
-        {words: st.words, cur: st.cur ++ c}),
-      {words: [], cur: ""}) in
-  st.words ++ map(fn(ignored) => st.cur, range(length(st.cur) > 0))
+?governor = [governors/build.rillgov]
+?include = [headers/std.rillh]
 
 def list_line = fn(item) =>
   item.target ++ " = " ++ item.source
