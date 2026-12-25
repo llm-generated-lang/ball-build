@@ -1,0 +1,472 @@
+# build.rill - ball-build: build BALL programs from ball.build manifests.
+#
+# Written only in BALL: no loops, no branches, no recursion.
+# All state is immutable; file work is gated through 0/1 flags.
+#
+# Usage:
+#   python3 ball subprojects/build/build.rill [--file FILE] [--list] [TARGET...]
+#   ballc subprojects/build/build.rill [--file FILE] [--list] [TARGET...]
+#
+# Each non-comment line in a manifest has this form:
+#   TARGET = SOURCE [BOUNCE_OPTIONS...]
+#
+# TARGET is the output executable path. SOURCE is a BALL source file. Options
+# after SOURCE are passed to bounce. Paths are relative to the manifest
+# directory. Paths with spaces are not supported.
+
+def choose = fn(flag, yes, no) => at(flag, no, [no, yes])
+def one_of = fn(x, xs) => xs |> any(fn(y) => y == x)
+def digit_chars = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+
+def starts_with = fn(prefix, s) =>
+  let n = length(prefix) in
+  (length(s) >= n) * (take(n, s) == prefix)
+
+def ends_with = fn(suffix, s) =>
+  let n = length(suffix) in
+  (length(s) >= n) * (drop(length(s) - n, s) == suffix)
+
+def after_prefix = fn(prefix, s) =>
+  choose(starts_with(prefix, s), trim(drop(length(prefix), s)), "")
+
+# ---------------------------------------------------------------------------
+# Paths and whitespace words
+# ---------------------------------------------------------------------------
+
+def dir_of = fn(path) =>
+  let parts = split("/", path) in
+  choose(length(parts) > 1,
+    join("/", take(length(parts) - 1, parts)),
+    ".")
+
+def is_abs = fn(path) => starts_with("/", path)
+
+def has_slash = fn(s) => s |> chars |> any(fn(c) => c == "/")
+
+def resolve_path = fn(base, p) =>
+  choose(is_abs(p), p,
+    choose(base == "", p,
+      choose(base == ".", p,
+        choose(starts_with("./", p), p, base ++ "/" ++ p))))
+
+def is_ws = fn(c) => max(c == " ", c == "\t")
+def has_ws = fn(s) => s |> chars |> any(is_ws)
+
+def split_words = fn(text) =>
+  let st = text
+    |> chars
+    |> foldl(fn(st, c) =>
+      choose(is_ws(c),
+        {words: st.words ++ map(fn(ignored) => st.cur, range(length(st.cur) > 0)),
+         cur: ""},
+        {words: st.words, cur: st.cur ++ c}),
+      {words: [], cur: ""}) in
+  st.words ++ map(fn(ignored) => st.cur, range(length(st.cur) > 0))
+
+def list_line = fn(item) =>
+  item.target ++ " = " ++ item.source
+    ++ choose(length(item.options) > 0, " " ++ join(" ", item.options), "")
+
+# ---------------------------------------------------------------------------
+# Source expansion, headers, and governors (same rules as bounce)
+# ---------------------------------------------------------------------------
+
+def header_libs = fn(text) =>
+  text |> split("\n")
+    |> keep(fn(line) => starts_with("# rillh-link:", trim(line)))
+    |> map(fn(line) => after_prefix("# rillh-link:", trim(line)))
+    |> keep(fn(name) => length(name) > 0)
+
+def header_has_cxx = fn(text) =>
+  text |> split("\n")
+    |> any(fn(line) => starts_with("# rillh-cxx", trim(line)))
+
+def directive_items = fn(name, line) =>
+  let t = trim(line) in
+  let eq_parts = split("=", t) in
+  let lhs = trim(first("", eq_parts)) in
+  let rhs = trim(join("=", drop(1, eq_parts))) in
+  let valid = (lhs == name) * (length(eq_parts) >= 2)
+    * starts_with("[", rhs) * ends_with("]", rhs) * (length(rhs) >= 2) in
+  let inner = take(length(rhs) - 2, drop(1, rhs)) in
+  let items = inner |> split(",") |> map(trim)
+    |> keep(fn(x) => length(x) > 0)
+    |> map(fn(x) => choose(
+      (length(x) >= 2) * (first("", x) == "\"") * (last("", x) == "\""),
+      drop(1, take(length(x) - 1, x)),
+      x)) in
+  choose(valid, items, [])
+
+def include_paths = fn(line) => directive_items("?include", line)
+def search_paths = fn(line) => directive_items("?include_path", line)
+def governor_paths = fn(line) => directive_items("?governor", line)
+
+def governor_line = fn(line) =>
+  let raw = trim(line) in
+  let body = trim(first("", split("#", raw))) in
+  let parts = split("=", body) in
+  let lhs = trim(first("", parts)) in
+  let rhs = trim(join("=", drop(1, parts))) in
+  let clean_lhs = choose(starts_with("?", lhs), drop(1, lhs), lhs) in
+  let canonical = choose(
+    (clean_lhs == "malloc_limit") + (clean_lhs == "malloc"), "malloc_limit",
+    choose((clean_lhs == "thread_limit") + (clean_lhs == "threads"),
+      "thread_limit",
+      choose(clean_lhs == "hardened", "hardened", ""))) in
+  let digits = (length(rhs) > 0)
+    * all(fn(c) => one_of(c, digit_chars), chars(rhs)) in
+  let hardened_ok = min(1, (canonical != "hardened")
+    + ((rhs == "0") + (rhs == "1"))) in
+  let valid = (length(parts) >= 2) * (canonical != "") * digits
+    * hardened_ok in
+  choose(body == "", {ok: 1, marker: "", error: ""},
+    choose(starts_with("#", raw), {ok: 1, marker: "", error: ""},
+      choose(valid,
+        {ok: 1, marker: "# rillgov: " ++ canonical ++ "=" ++ rhs, error: ""},
+        {ok: 0, marker: "", error: "invalid governor directive: " ++ raw})))
+
+def governor_file_markers = fn(path) =>
+  choose(io_exists(path),
+    let text = io_read_text(1, path, "") in
+    let parsed = map(governor_line, split("\n", text)) in
+    let errors = parsed |> map(fn(r) => r.error)
+      |> keep(fn(e) => length(e) > 0) in
+    choose(length(errors) > 0,
+      {ok: 0, lines: [], error: first("", errors)},
+      {ok: 1,
+       lines: parsed |> map(fn(r) => r.marker)
+         |> keep(fn(m) => length(m) > 0),
+       error: ""}),
+    {ok: 0, lines: [], error: "cannot include governor " ++ path})
+
+def resolve_dir = fn(base, d) =>
+  choose(starts_with("/", d), d, dir_of(base) ++ "/" ++ d)
+
+def resolve_include = fn(base, inc, search) =>
+  let local = dir_of(base) ++ "/" ++ inc in
+  let candidates = [local] ++ map(fn(d) => d ++ "/" ++ inc, search) in
+  choose(starts_with("/", inc), inc,
+    choose(io_exists(local), local,
+      let found = keep(fn(p) => io_exists(p), candidates) in
+      choose(length(found) > 0, first("", found), local)))
+
+def expand_step = fn(s, ignored) =>
+  choose(length(s.work) == 0, s,
+    let item = first({kind: 0, text: "", base: ""}, s.work) in
+    let rest = drop(1, s.work) in
+    choose(s.error != "",
+      {work: [], out: s.out, seen: s.seen, search: s.search, error: s.error},
+      choose(item.kind == 2,
+        let gov = governor_file_markers(item.text) in
+        choose(gov.ok,
+          {work: map(fn(m) => {kind: 0, text: m, base: ""}, gov.lines)
+             ++ rest,
+           out: s.out, seen: s.seen, search: s.search, error: s.error},
+          {work: [], out: s.out, seen: s.seen, search: s.search,
+           error: gov.error}),
+        choose(item.kind == 1,
+          choose(has(item.text, s.seen),
+            {work: [], out: s.out, seen: s.seen, search: s.search,
+             error: "include cycle: " ++ item.text},
+            choose(io_exists(item.text),
+              let text = io_read_text(1, item.text, "") in
+              let pieces = map(fn(line) => {kind: 0, text: line, base: item.text},
+                split("\n", text)) in
+              {work: pieces ++ rest, out: s.out,
+               seen: put(item.text, 1, s.seen), search: s.search,
+               error: s.error},
+              {work: [], out: s.out, seen: s.seen, search: s.search,
+               error: "cannot include " ++ item.text})),
+          let paths = include_paths(item.text) in
+          let govs = governor_paths(item.text) in
+          let dirs = search_paths(item.text) in
+          let resolved_dirs = map(fn(d) => resolve_dir(item.base, d), dirs) in
+          choose(length(dirs) > 0,
+            {work: rest, out: s.out, seen: s.seen,
+             search: resolved_dirs ++ s.search, error: s.error},
+            choose(length(govs) > 0,
+              let additions = map(fn(p) =>
+                {kind: 2, text: resolve_include(item.base, p, s.search),
+                 base: ""}, govs) in
+              {work: additions ++ rest, out: s.out, seen: s.seen,
+               search: s.search, error: s.error},
+              choose(length(paths) > 0,
+                let additions = map(fn(p) =>
+                  {kind: 1, text: resolve_include(item.base, p, s.search),
+                   base: ""}, paths) in
+                {work: additions ++ rest, out: s.out, seen: s.seen,
+                 search: s.search, error: s.error},
+                {work: rest, out: s.out ++ [item.text], seen: s.seen,
+                 search: s.search, error: s.error})))))))
+
+def expand_source = fn(flag, base, text, search) =>
+  let lines = split("\n", text) in
+  let initial = {
+    work: map(fn(line) => {kind: 0, text: line, base: base}, lines),
+    out: [], seen: empty_dict, search: search, error: ""
+  } in
+  let budget = max(5000, length(lines) * 4) in
+  let st = foldl(expand_step, initial, range(flag * budget)) in
+  let finished = (length(st.work) == 0) * (st.error == "") in
+  let limit_error = choose(length(st.work) == 0, "",
+    "include expansion limit reached") in
+  let error = choose(st.error == "", limit_error, st.error) in
+  choose(flag,
+    {ok: finished, text: join("\n", st.out), error: error},
+    {ok: 1, text: text, error: ""})
+
+# ---------------------------------------------------------------------------
+# Manifest parsing and option parsing
+# ---------------------------------------------------------------------------
+
+def parse_manifest = fn(path) =>
+  let exists = io_exists(path) in
+  let text = io_read_text(exists, path, "") in
+  let lines = split("\n", text) in
+  let numbered = map(fn(i) =>
+    {line: trim(at(i, "", lines)), num: i + 1}, range(length(lines))) in
+  let st = foldl(fn(st, item) =>
+    choose(st.error != "", st,
+      choose((length(item.line) == 0) + starts_with("#", item.line), st,
+        let parts = split("=", item.line) in
+        choose(length(parts) >= 2,
+          let target = trim(first("", parts)) in
+          let rhs = trim(join("=", drop(1, parts))) in
+          let words = split_words(rhs) in
+          let target_ok = (length(target) > 0) * (1 - has_ws(target)) in
+          choose(target_ok,
+            choose(length(words) >= 1,
+              let source = at(0, "", words) in
+              let options = drop(1, words) in
+              choose(has(target, st.seen),
+                {targets: st.targets, seen: st.seen,
+                 error: "line " ++ str(item.num) ++ ": duplicate target '"
+                   ++ target ++ "'"},
+                {targets: st.targets
+                   ++ [{target: target, source: source, options: options}],
+                 seen: put(target, 1, st.seen), error: ""}),
+              {targets: st.targets, seen: st.seen,
+               error: "line " ++ str(item.num) ++ ": missing source file"}),
+            {targets: st.targets, seen: st.seen,
+             error: "line " ++ str(item.num)
+               ++ ": target must be one path without spaces"}),
+          {targets: st.targets, seen: st.seen,
+           error: "line " ++ str(item.num)
+             ++ ": expected TARGET = SOURCE [OPTIONS]"}))),
+    {targets: [], seen: empty_dict, error: ""}, numbered) in
+  choose(exists,
+    choose(st.error != "", {targets: [], error: st.error},
+      choose(length(st.targets) == 0, {targets: [], error: "no build targets"},
+        {targets: st.targets, error: ""})),
+    {targets: [], error: "manifest not found: " ++ path})
+
+def link_path = fn(base, p) =>
+  choose(is_abs(p), p,
+    choose(has_slash(p) + ends_with(".a", p) + ends_with(".so", p),
+      resolve_path(base, p), p))
+
+def parse_options = fn(base, args) =>
+  foldl(fn(s, i) =>
+    let a = at(i, "", args) in
+    let next = at(i + 1, "", args) in
+    choose(s.skip,
+      with({skip: 0}, s),
+      choose(a == "--header",
+        with({headers: s.headers ++ [resolve_path(base, next)], skip: 1}, s),
+        choose(a == "--link",
+          with({libs: s.libs ++ [link_path(base, next)], skip: 1}, s),
+          choose(a == "--governor",
+            with({governors: s.governors ++ [resolve_path(base, next)],
+                  skip: 1}, s),
+            choose(starts_with("--governor=", a),
+              with({governors: s.governors
+                      ++ [resolve_path(base, drop(11, a))], skip: 0}, s),
+              choose((a == "-I") + (a == "--include-path"),
+                with({search: s.search ++ [resolve_path(base, next)],
+                      skip: 1}, s),
+                choose(starts_with("-I", a) * (length(a) > 2),
+                  with({search: s.search
+                          ++ [resolve_path(base, drop(2, a))], skip: 0}, s),
+                  choose(starts_with("--include-path=", a),
+                    with({search: s.search
+                            ++ [resolve_path(base, drop(15, a))], skip: 0}, s),
+                    choose(a == "--cxx",
+                      with({cxx: 1, skip: 0}, s),
+                      with({rest: s.rest ++ [a], skip: 0}, s)))))))))),
+    {rest: [], headers: [], libs: [], cxx: 0, search: [],
+     governors: [], skip: 0},
+    range(length(args)))
+
+# ---------------------------------------------------------------------------
+# Building
+# ---------------------------------------------------------------------------
+
+def path_prefixes = fn(path) =>
+  let parts = split("/", path) in
+  let raw = map(fn(i) => join("/", take(i + 1, parts)),
+    range(length(parts))) in
+  keep(fn(p) => length(p) > 0, raw)
+
+def ensure_dir = fn(flag, path) =>
+  let prefixes = path_prefixes(path) in
+  let ok = map(fn(p) => io_mkdir(flag, p), prefixes) in
+  choose(flag, all(fn(v) => v, ok), 0)
+
+def compile_target = fn(flag, base, item) =>
+  let opts = parse_options(base, item.options) in
+  let opt_ok = length(opts.rest) == 0 in
+  let opt_err = choose(opt_ok, "",
+    "unknown build option: " ++ first("", opts.rest)) in
+  let src_path = resolve_path(base, item.source) in
+  let exists = io_exists(src_path) in
+  let read_flag = flag * exists in
+  let source_text = io_read_text(read_flag, src_path, "") in
+  let header_raw = map(fn(h) => io_read_text(read_flag, h, ""),
+    opts.headers) in
+  let header_results = map(fn(i) =>
+    expand_source(read_flag, at(i, "", opts.headers),
+      at(i, "", header_raw), opts.search),
+    range(length(opts.headers))) in
+  let header_texts = map(fn(r) => r.text, header_results) in
+  let header_errors = header_results |> map(fn(r) => r.error)
+    |> keep(fn(e) => length(e) > 0) in
+  let header_ok = length(header_errors) == 0 in
+  let header_blob = join("\n", header_texts) in
+  let cli_gov_results = map(governor_file_markers, opts.governors) in
+  let cli_gov_errors = cli_gov_results |> map(fn(r) => r.error)
+    |> keep(fn(e) => length(e) > 0) in
+  let cli_gov_ok = length(cli_gov_errors) == 0 in
+  let cli_gov_blob = join("\n",
+    flatten(map(fn(r) => r.lines, cli_gov_results))) in
+  let gov_prefix = choose(length(cli_gov_blob) > 0,
+    cli_gov_blob ++ "\n", "") in
+  let expanded = expand_source(read_flag, src_path, source_text,
+    opts.search) in
+  let expanded_source = expanded.text in
+  let source_libs = header_libs(expanded_source) in
+  let directive_libs = flatten(map(header_libs, header_texts))
+    ++ source_libs in
+  let directive_cxx = max(header_texts |> any(header_has_cxx),
+    header_has_cxx(expanded_source)) in
+  let libs = opts.libs ++ directive_libs in
+  let cxx = max(opts.cxx, directive_cxx) in
+  let link_requested = max(length(libs) > 0, cxx) in
+  let program_source = gov_prefix ++ header_blob
+    ++ choose(length(header_blob) > 0, "\n" ++ expanded_source,
+      expanded_source) in
+  let base_ok = flag * opt_ok * exists * expanded.ok * header_ok
+    * cli_gov_ok in
+  let error = choose(opt_ok,
+    choose(exists,
+      choose(expanded.ok,
+        choose(header_ok,
+          choose(cli_gov_ok, "",
+            first("governor error", cli_gov_errors)),
+          first("include error", header_errors)),
+        expanded.error),
+      "source not found: " ++ item.source),
+    opt_err) in
+  let out_path = resolve_path(base, item.target) in
+  let dir_ok = ensure_dir(base_ok, dir_of(out_path)) in
+  let compile_flag = base_ok * dir_ok in
+  let compiled_plain = io_native_compile(
+    compile_flag * (1 - link_requested), program_source) in
+  let compiled_linked = io_native_compile_linked(
+    compile_flag * link_requested, program_source, libs, cxx) in
+  let bytes = choose(link_requested, compiled_linked, compiled_plain) in
+  let wrote = io_write_bytes(
+    compile_flag * (length(bytes) > 0), out_path, bytes) in
+  let chmod_ok = io_chmod(compile_flag * wrote, out_path, 493) in
+  let ok = compile_flag * (length(bytes) > 0) * wrote * chmod_ok in
+  let fail_message = choose(flag * (1 - ok),
+    choose(base_ok,
+      choose(dir_ok,
+        choose((length(bytes) > 0) * wrote,
+          "ball-build: target '" ++ item.target ++ "' failed",
+          "ball-build: cannot write target '" ++ item.target ++ "'"),
+        "ball-build: cannot create output directory"),
+      "ball-build: " ++ error),
+    "") in
+  let out_text = choose(ok, "built " ++ item.target ++ "\n", "") in
+  let err_text = choose(length(fail_message) > 0,
+    fail_message ++ "\n", "") in
+  let showed = io_stdout(flag * ok, out_text) in
+  let complained = io_stderr(length(err_text) > 0, err_text) in
+  ok
+
+def build_all = fn(flag, base, items) =>
+  let st = foldl(fn(st, item) =>
+    let go = flag * (1 - st.fail) in
+    let ok = compile_target(go, base, item) in
+    {fail: max(st.fail, go * (1 - ok))},
+    {fail: 0}, items) in
+  st.fail
+
+# ---------------------------------------------------------------------------
+# Command line
+# ---------------------------------------------------------------------------
+
+def usage = "usage: ball-build [--file FILE] [--list] [TARGET...]\n\nBuild native x86-64 BALL programs from a ball.build manifest. The default\nmanifest is `ball.build` in the current directory.\n\nEach non-comment line has this form:\n\n    TARGET = SOURCE [BOUNCE_OPTIONS...]\n\nTARGET is the output executable path. SOURCE is a BALL source file. Options\nafter SOURCE are passed to bounce, such as --governor, --header, --link,\n--cxx, or -I. Paths are relative to the manifest directory. Paths with\nspaces are not supported.\n"
+
+def parse_cli = fn(cli_args) =>
+  foldl(fn(st, i) =>
+    let a = at(i, "", cli_args) in
+    let next = at(i + 1, "", cli_args) in
+    choose(st.skip,
+      with({skip: 0}, st),
+      choose((a == "-h") + (a == "--help"),
+        with({help: 1, skip: 0}, st),
+        choose(a == "--file",
+          choose(i + 1 < length(cli_args),
+            with({manifest: next, skip: 1}, st),
+            with({error: "--file needs a path", skip: 0}, st)),
+          choose(a == "--list",
+            with({list: 1, skip: 0}, st),
+            choose(starts_with("-", a),
+              with({error: "unknown option '" ++ a ++ "'", skip: 0}, st),
+              with({targets: st.targets ++ [a], skip: 0}, st)))))),
+    {manifest: "ball.build", list: 0, targets: [], help: 0,
+     error: "", skip: 0},
+    range(length(cli_args)))
+
+def select_targets = fn(targets, wanted) =>
+  let by_target = foldl(fn(d, item) =>
+    put(item.target, item, d), empty_dict, targets) in
+  let names = choose(length(wanted) > 0, wanted,
+    map(fn(item) => item.target, targets)) in
+  let missing = keep(fn(n) => 1 - has(n, by_target), names) in
+  choose(length(missing) > 0,
+    {items: [], error: "unknown target '" ++ first("", missing) ++ "'"},
+    {items: map(fn(n) =>
+      get(n, {target: n, source: "", options: []}, by_target), names),
+     error: ""})
+
+def build_main = fn(cli_args) =>
+  let cli = parse_cli(cli_args) in
+  let base = dir_of(cli.manifest) in
+  let parsed = parse_manifest(cli.manifest) in
+  let m_ok = parsed.error == "" in
+  let selected = select_targets(parsed.targets, cli.targets) in
+  let s_ok = selected.error == "" in
+  let active = (1 - cli.help) * (cli.error == "") in
+  let ready = active * m_ok * s_ok in
+  let run_build = ready * (1 - cli.list) in
+  let build_fail = build_all(run_build, base, selected.items) in
+  let error_text = choose(cli.error != "", cli.error,
+    choose(1 - m_ok, parsed.error,
+      choose(1 - s_ok, selected.error, ""))) in
+  let show_error = (1 - cli.help) * (error_text != "") in
+  let list_flag = ready * cli.list in
+  let list_text = choose(list_flag,
+    join("\n", map(list_line, selected.items))
+      ++ choose(length(selected.items) > 0, "\n", ""), "") in
+  let ok = choose(cli.help, 1,
+    choose(cli.list, ready, ready * (1 - build_fail))) in
+  let showed_help = io_stdout(cli.help, usage) in
+  let showed_error = io_stderr(show_error,
+    choose(show_error, "ball-build: " ++ error_text ++ "\n", "")) in
+  let showed_list = io_stdout(list_flag, list_text) in
+  let set = io_set_exit(choose(ok, 0, 1)) in
+  set
+
+build_main(args)
