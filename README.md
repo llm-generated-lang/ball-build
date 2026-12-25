@@ -4,6 +4,9 @@
 BALL in `build.rill`. It reads a `ball.build` manifest and compiles targets to
 native x86-64 Linux executables through `bounce`.
 
+Part of [BALL](https://github.com/llm-generated-lang/ball), generated for
+the [llm-generated-lang research record](https://github.com/llm-generated-lang).
+
 `ball-build` needs the BALL runtime and the `bounce` compiler:
 
 - https://github.com/llm-generated-lang/ball
