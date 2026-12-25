@@ -1,0 +1,4 @@
+# Native build targets for ball-build.
+# Format: TARGET = SOURCE [bounce options...]
+
+build/ball-build = build.rill
